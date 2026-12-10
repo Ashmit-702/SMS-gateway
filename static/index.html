@@ -33,6 +33,7 @@
         <label for="contactPhone">Indian mobile number</label><input id="contactPhone" required inputmode="tel" placeholder="9876543210 or +919876543210">
         <label for="consentSource">Consent record / source (optional)</label><input id="consentSource" maxlength="200" placeholder="e.g. Opted in on website, 10 Dec 2026">
         <label class="consent"><input id="consentCheck" type="checkbox" required><span>I have the recipient's permission to store this number, check its carrier, and send them ordinary SMS messages.</span></label>
+        <p class="muted" style="margin:8px 0 0">The carrier (Jio, Airtel, Vi, BSNL…) is looked up automatically when you save, including ported numbers.</p>
         <div class="actions"><button type="submit">Save contact</button></div>
       </form>
       <div id="contactNotice"></div>
@@ -49,7 +50,7 @@
       <p class="muted">The message is queued by SMSGate first. Final sent/delivered status depends on the Android device, SIM, network and carrier.</p>
     </section>
     <section class="card wide">
-      <div class="toolbar"><h2 style="margin:0 auto 0 0">Contact directory</h2><button id="refreshContacts" class="secondary">Refresh</button></div>
+      <div class="toolbar"><h2 style="margin:0 auto 0 0">Contact directory</h2><button id="lookupMissing" class="secondary" title="Look up the carrier for every consented contact that has none yet">Check all missing carriers</button><button id="refreshContacts" class="secondary">Refresh</button></div>
       <div class="tablewrap"><table><thead><tr><th>Name</th><th>Phone</th><th>Carrier</th><th>Consent</th><th>Actions</th></tr></thead><tbody id="contactsBody"><tr><td colspan="5">Loading…</td></tr></tbody></table></div>
       <div id="lookupNotice"></div>
     </section>
@@ -150,7 +151,37 @@ $('assignmentsBody').addEventListener('click', async e => {
   } catch(err) { notice('assignmentNotice',err.message,'error'); }
 });
 async function refreshAll() { try { await Promise.all([loadConfig(),loadContacts(),loadMessages(),loadOperators(),loadAssignments()]); } catch(e) { notice('messagesNotice',e.message,'error'); } }
-$('contactForm').addEventListener('submit', async e => { e.preventDefault(); try { await api('/api/contacts',{method:'POST',body:JSON.stringify({name:$('contactName').value,phone:$('contactPhone').value,consent:$('consentCheck').checked,consent_source:$('consentSource').value})}); e.target.reset(); notice('contactNotice','Contact saved.','ok'); await loadContacts(); } catch(err) { notice('contactNotice',err.message,'error'); } });
+$('contactForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const btn = e.target.querySelector('button[type="submit"]'); btn.disabled = true;
+  notice('contactNotice','Saving contact and checking its carrier…');
+  try {
+    const r = await api('/api/contacts',{method:'POST',body:JSON.stringify({name:$('contactName').value,phone:$('contactPhone').value,consent:$('consentCheck').checked,consent_source:$('consentSource').value})});
+    e.target.reset();
+    const l = r.operator_lookup;
+    if (!l) notice('contactNotice','Contact saved.','ok');
+    else if (l.operator) notice('contactNotice',`Contact saved. Carrier: ${l.operator}.`,'ok');
+    else notice('contactNotice',`Contact saved, but the carrier could not be found (${l.error}). Use "Check carrier" to retry.`);
+    await loadContacts();
+  } catch(err) { notice('contactNotice',err.message,'error'); }
+  finally { btn.disabled = false; }
+});
+$('lookupMissing').onclick = async () => {
+  const btn = $('lookupMissing'); btn.disabled = true;
+  notice('lookupNotice','Checking carriers for contacts without one…');
+  try {
+    const r = await api('/api/contacts/lookup-missing',{method:'POST',body:'{}'});
+    if (!r.checked) notice('lookupNotice','Every consented contact already has a carrier.','ok');
+    else notice('lookupNotice',`Checked ${r.checked}: ${r.found} found, ${r.failed} not found.${r.more_remaining ? ' More remain — click again to continue.' : ''}`, r.failed ? '' : 'ok');
+    await loadContacts();
+  } catch(err) { notice('lookupNotice',err.message,'error'); }
+  finally { btn.disabled = false; }
+};
+$('assignmentContact').addEventListener('change', e => {
+  const c = contactsCache.find(x => String(x.id) === e.target.value);
+  const sel = $('assignmentOperator');
+  if (c && c.operator && [...sel.options].some(o => o.value === c.operator)) sel.value = c.operator;
+});
 $('contactsBody').addEventListener('click', async e => {
   const lookup = e.target.dataset.lookup, revoke = e.target.dataset.revoke, renew = e.target.dataset.renew;
   try {
