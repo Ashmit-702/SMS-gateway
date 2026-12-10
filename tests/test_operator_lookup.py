@@ -104,3 +104,92 @@ def test_manual_lookup_endpoint(client, monkeypatch):
     monkeypatch.setattr(client.app_module, "lookup_operator", fake_lookup({"+919876543210": "Airtel"}))
     r = client.post(f"/api/contacts/{cid}/lookup", auth=AUTH)
     assert r.status_code == 200 and r.json()["operator"] == "Airtel"
+
+
+# --- Operator routing: request format + service number ------------------------
+
+import json as _json
+
+
+class FakeResp:
+    def __init__(self, status=201, payload=None):
+        self.status_code = status
+        self._p = payload or {"id": "gw-1", "state": "Pending"}
+        self.text = _json.dumps(self._p)
+
+    def json(self):
+        return self._p
+
+
+@pytest.fixture
+def routed(client, tmp_path, monkeypatch):
+    """Point the directory at a CSV with real (test) service numbers filled in."""
+    csv_path = tmp_path / "ops.csv"
+    csv_path.write_text(
+        "carrier,aliases,request_format,service_number\n"
+        "Jio,Reliance Jio,{num},12345\n"
+        "Vi,Vodafone Idea,CEL {num},67890\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(client.app_module, "DIRECTORY_PATH", csv_path)
+    return client
+
+
+def test_directory_carries_routing(client):
+    d = {x["carrier"]: x for x in client.app_module.directory()}
+    assert d["Jio"]["request_format"] == "{num}"
+    assert d["Vi"]["request_format"] == "CEL {num}"
+    assert d["MTNL"]["service_number"] == ""  # left unconfigured on purpose
+
+
+def test_build_operator_request(routed):
+    msg, svc = routed.app_module.build_operator_request("Vi", "+919876543210")
+    assert msg == "CEL 919876543210" and svc == "67890"
+
+
+def test_build_request_blocks_placeholder(client):
+    # The shipped CSV has <...> placeholders, so sending must be refused.
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException):
+        client.app_module.build_operator_request("Jio", "+919876543210")
+
+
+def test_location_request_blocked_without_consent(routed, monkeypatch):
+    monkeypatch.setattr(routed.app_module, "AUTO_OPERATOR_LOOKUP", False)
+    cid = add(routed, "9876543210").json()["id"]
+    routed.post(f"/api/contacts/{cid}/revoke", auth=AUTH)
+    r = routed.post(f"/api/contacts/{cid}/location-request", auth=AUTH, json={"confirm": True})
+    assert r.status_code == 403
+
+
+def test_location_request_needs_confirm(routed, monkeypatch):
+    monkeypatch.setattr(routed.app_module, "lookup_operator", fake_lookup({"+919876543210": "Jio"}))
+    cid = add(routed, "9876543210").json()["id"]
+    r = routed.post(f"/api/contacts/{cid}/location-request", auth=AUTH, json={"confirm": False})
+    assert r.status_code == 400
+
+
+def test_location_request_sends_to_service_number(routed, monkeypatch):
+    monkeypatch.setattr(routed.app_module, "lookup_operator", fake_lookup({"+919876543210": "Vodafone Idea"}))
+    cid = add(routed, "9876543210").json()["id"]  # auto lookup stores carrier "Vi"
+    captured = {}
+
+    def fake_gateway(method, path, **kw):
+        captured["path"] = path
+        captured["body"] = kw.get("json")
+        return FakeResp()
+
+    monkeypatch.setattr(routed.app_module, "gateway_request", fake_gateway)
+    r = routed.post(f"/api/contacts/{cid}/location-request", auth=AUTH, json={"confirm": True})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["carrier"] == "Vi"
+    assert body["request_text"] == "CEL 919876543210"
+    assert body["service_number"] == "67890"
+    assert captured["path"] == "messages"
+    assert captured["body"]["phoneNumbers"] == ["67890"]
+    assert captured["body"]["textMessage"]["text"] == "CEL 919876543210"
+    # Recorded transparently as an outgoing message to the service number.
+    msgs = routed.get("/api/messages", auth=AUTH).json()
+    assert any(m["phone"] == "67890" and m["message"] == "CEL 919876543210"
+               and m["direction"] == "outgoing" for m in msgs)

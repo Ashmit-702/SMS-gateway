@@ -60,3 +60,32 @@ change or rate-limit at any time; failures never block saving or sending.
 Upload operator_lookup.py and operator_directory.csv next to app.py, then:
   pip install -r requirements.txt
   python -m pytest -q
+
+Operator location requests (routing: format + service number)
+=============================================================
+
+operator_directory.csv now has two more columns:
+  request_format   the command to send, with {num} replaced by the 91-prefixed
+                   national number (e.g. "CEL {num}" -> "CEL 919876543210")
+  service_number   the operator service number the request is sent TO
+
+New action: POST /api/contacts/{id}/location-request and a "Request location"
+button on each consented contact. It:
+  - requires the contact's consent to be active (revoked = blocked),
+  - resolves the carrier (looking it up if not stored yet),
+  - builds the command from request_format and sends it to service_number
+    through the same SMSGate device + daily limit + send-interval guard as
+    normal SMS, and records it as an outgoing message to the service number.
+The operator's reply (if any) arrives separately as an incoming SMS via the
+webhook; this endpoint does not parse a location out of it.
+
+The shipped operator_directory.csv has <PLACEHOLDER> service numbers, so
+sending is refused until you put in the real request format and service number
+for each operator. These values and their use depend on the operator and on
+your authorisation to query a number; fill them in only for operators/services
+you are permitted to use, and only send for numbers whose owner has consented.
+
+NOTE on the earlier "does not send operator service commands" line above: that
+described the administrative *assignment* feature, which still only records
+routing. This location-request action is a separate, explicit, consent-gated
+step and does send an operator command.

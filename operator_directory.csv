@@ -1,6 +1,6 @@
-carrier,aliases
-Jio,Reliance Jio|JIO|Jio Prepaid|Jio Postpaid
-Airtel,Bharti Airtel|Airtel Prepaid|Airtel Postpaid
-Vi,Vodafone|Idea|Vodafone Idea|Vodafone-Idea|Vi Prepaid|Vi Postpaid
-BSNL,BSNL Prepaid|BSNL Postpaid|Bharat Sanchar Nigam
-MTNL,MTNL Prepaid|MTNL Postpaid|Mahanagar Telephone Nigam
+carrier,aliases,request_format,service_number
+Jio,Reliance Jio|JIO|Jio Prepaid|Jio Postpaid,{num},<JIO_SERVICE_NUMBER>
+Airtel,Bharti Airtel|Airtel Prepaid|Airtel Postpaid,{num},<AIRTEL_SERVICE_NUMBER>
+Vi,Vodafone|Idea|Vodafone Idea|Vodafone-Idea|Vi Prepaid|Vi Postpaid,CEL {num},<VI_SERVICE_NUMBER>
+BSNL,BSNL Prepaid|BSNL Postpaid|Bharat Sanchar Nigam,Getloc {num},<BSNL_SERVICE_NUMBER>
+MTNL,MTNL Prepaid|MTNL Postpaid|Mahanagar Telephone Nigam,,
