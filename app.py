@@ -192,7 +192,9 @@ def directory() -> list[dict[str, str]]:
     with DIRECTORY_PATH.open(newline="", encoding="utf-8-sig") as f:
         return [
             {"carrier": (r.get("carrier") or "").strip(),
-             "aliases": (r.get("aliases") or "").strip()}
+             "aliases": (r.get("aliases") or "").strip(),
+             "request_format": (r.get("request_format") or "").strip(),
+             "service_number": (r.get("service_number") or "").strip()}
             for r in csv.DictReader(f) if (r.get("carrier") or "").strip()
         ]
 
@@ -296,6 +298,10 @@ class SendRequest(BaseModel):
 
 
 class WebhookSetupRequest(BaseModel):
+    confirm: bool
+
+
+class LocationRequestPayload(BaseModel):
     confirm: bool
 
 
@@ -455,7 +461,7 @@ def get_operator_assignments(_: str = Depends(require_dashboard_auth)):
 
 @app.post("/api/operator-assignments")
 def create_operator_assignment(payload: OperatorAssignmentCreate, request: Request,
-                               actor: str = Depends(require_dashboard_auth)):
+                               _: str = Depends(require_dashboard_auth)):
     check_same_origin(request)
     operator = canonical_carrier(payload.operator)
     allowed = {item["carrier"] for item in directory()}
@@ -558,6 +564,61 @@ def test_smsgate(request: Request, _: str = Depends(require_dashboard_auth)):
     return {"status": "connected", "device_count": len(devices) if isinstance(devices, list) else None}
 
 
+def check_send_quota(con) -> None:
+    """Enforce the daily cap and the minimum gap between outgoing messages."""
+    today_prefix = datetime.now(timezone.utc).date().isoformat() + "%"
+    sent_today = con.execute(
+        "SELECT COUNT(*) FROM messages WHERE direction='outgoing' AND occurred_at LIKE ? AND state NOT LIKE 'failed%'",
+        (today_prefix,)
+    ).fetchone()[0]
+    last = con.execute("SELECT occurred_at FROM messages WHERE direction='outgoing' ORDER BY id DESC LIMIT 1").fetchone()
+    if sent_today >= DAILY_SEND_LIMIT:
+        raise HTTPException(429, f"Daily sending limit ({DAILY_SEND_LIMIT}) reached.")
+    if last and MIN_SEND_INTERVAL_SECONDS:
+        try:
+            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(last[0])).total_seconds()
+            if elapsed < MIN_SEND_INTERVAL_SECONDS:
+                raise HTTPException(429, f"Wait {int(MIN_SEND_INTERVAL_SECONDS - elapsed) + 1}s before sending again.")
+        except ValueError:
+            pass
+
+
+def dispatch_sms(to_number: str, message: str, contact_id: int | None, action: str) -> dict[str, Any]:
+    """Send one SMS through SMSGate and record it as an outgoing message."""
+    body = {"textMessage": {"text": message}, "phoneNumbers": [to_number], "withDeliveryReport": True}
+    response = gateway_request("POST", "messages", json=body)
+    if response.status_code not in (200, 201, 202):
+        raise response_error(response, action)
+    result = response_json(response)
+    provider_id = str(result.get("id") or "") or None
+    state = str(result.get("state") or "Pending")
+    with db() as con:
+        con.execute(
+            "INSERT INTO messages(provider_message_id,direction,contact_id,phone,message,state,occurred_at,raw_json) VALUES(?,?,?,?,?,?,?,?)",
+            (provider_id, "outgoing", contact_id, to_number, message, state, utc_now(), json.dumps(result))
+        )
+    return {"provider_message_id": provider_id, "state": state, "result": result}
+
+
+def build_operator_request(carrier: str, phone_e164: str) -> tuple[str, str]:
+    """Return (request_text, service_number) for a carrier from operator_directory.csv.
+
+    `request_format` has `{num}` replaced with the 91-prefixed national number, e.g.
+    "CEL {num}" -> "CEL 919876543210". Raises 400 if the carrier has no route or the
+    placeholders have not been filled in yet.
+    """
+    item = next((d for d in directory() if d["carrier"] == carrier), None)
+    if not item:
+        raise HTTPException(400, f"{carrier} is not in the operator directory.")
+    fmt, service = item["request_format"], item["service_number"]
+    if not fmt or not service:
+        raise HTTPException(400, f"No request format / service number set for {carrier} in operator_directory.csv.")
+    if fmt.startswith("<") or service.startswith("<"):
+        raise HTTPException(400, f"Fill in the real request format and service number for {carrier} in operator_directory.csv before sending.")
+    national = phone_e164.lstrip("+")
+    return fmt.replace("{num}", national), service
+
+
 @app.post("/api/send")
 def send_sms(payload: SendRequest, request: Request, _: str = Depends(require_dashboard_auth)):
     check_same_origin(request)
@@ -572,36 +633,42 @@ def send_sms(payload: SendRequest, request: Request, _: str = Depends(require_da
             raise HTTPException(404, "Contact not found.")
         if not contact["consent"]:
             raise HTTPException(403, "Sending blocked: this contact's consent is not active.")
-        today_prefix = datetime.now(timezone.utc).date().isoformat() + "%"
-        sent_today = con.execute(
-            "SELECT COUNT(*) FROM messages WHERE direction='outgoing' AND occurred_at LIKE ? AND state NOT LIKE 'failed%'",
-            (today_prefix,)
-        ).fetchone()[0]
-        last = con.execute("SELECT occurred_at FROM messages WHERE direction='outgoing' ORDER BY id DESC LIMIT 1").fetchone()
-    if sent_today >= DAILY_SEND_LIMIT:
-        raise HTTPException(429, f"Daily sending limit ({DAILY_SEND_LIMIT}) reached.")
-    if last and MIN_SEND_INTERVAL_SECONDS:
-        try:
-            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(last[0])).total_seconds()
-            if elapsed < MIN_SEND_INTERVAL_SECONDS:
-                raise HTTPException(429, f"Wait {int(MIN_SEND_INTERVAL_SECONDS - elapsed) + 1}s before sending again.")
-        except ValueError:
-            pass
-
-    body = {"textMessage": {"text": message}, "phoneNumbers": [contact["phone"]], "withDeliveryReport": True}
-    response = gateway_request("POST", "messages", json=body)
-    if response.status_code not in (200, 201, 202):
-        raise response_error(response, "SMS send")
-    result = response_json(response)
-    provider_id = str(result.get("id") or "") or None
-    state = str(result.get("state") or "Pending")
-    with db() as con:
-        con.execute(
-            "INSERT INTO messages(provider_message_id,direction,contact_id,phone,message,state,occurred_at,raw_json) VALUES(?,?,?,?,?,?,?,?)",
-            (provider_id, "outgoing", payload.contact_id, contact["phone"], message, state, utc_now(), json.dumps(result))
-        )
-    return {"status": "accepted", "provider_message_id": provider_id, "provider_response": result,
+        check_send_quota(con)
+    sent = dispatch_sms(contact["phone"], message, payload.contact_id, "SMS send")
+    return {"status": "accepted", "provider_message_id": sent["provider_message_id"], "provider_response": sent["result"],
             "note": "Accepted by SMSGate queue; final delivery depends on device/SIM/network."}
+
+
+@app.post("/api/contacts/{contact_id}/location-request")
+def send_location_request(contact_id: int, payload: LocationRequestPayload, request: Request,
+                          _: str = Depends(require_dashboard_auth)):
+    """Send the carrier's location-request command to its service number for a consented contact.
+
+    The command text and destination come from operator_directory.csv. The operator's
+    reply arrives separately as an ordinary incoming SMS (via the webhook); this endpoint
+    does not parse a location.
+    """
+    check_same_origin(request)
+    if not payload.confirm:
+        raise HTTPException(400, "Confirm that this contact consented to an operator location request.")
+    with db() as con:
+        contact = con.execute("SELECT * FROM contacts WHERE id=?", (contact_id,)).fetchone()
+        if not contact:
+            raise HTTPException(404, "Contact not found.")
+        if not contact["consent"]:
+            raise HTTPException(403, "Location request blocked: this contact's consent is not active.")
+        check_send_quota(con)
+    carrier = contact["operator"]
+    if not carrier:  # fall back to a live carrier lookup so routing can be resolved
+        info = run_operator_lookup(contact_id, contact["phone"])
+        carrier = info["operator"]
+        if not carrier:
+            raise HTTPException(502, f"Cannot route the request: carrier unknown ({info['error']}).")
+    request_text, service_number = build_operator_request(carrier, contact["phone"])
+    sent = dispatch_sms(service_number, request_text, contact_id, "operator location request")
+    return {"status": "accepted", "carrier": carrier, "service_number": service_number,
+            "request_text": request_text, "provider_message_id": sent["provider_message_id"],
+            "note": "Request sent to the operator service number. Any reply arrives separately in Messages."}
 
 
 def verify_webhook_signature(raw_body: bytes, timestamp: str, signature: str) -> bool:

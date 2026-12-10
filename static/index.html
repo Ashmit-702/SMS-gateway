@@ -32,7 +32,7 @@
         <label for="contactName">Contact name</label><input id="contactName" required maxlength="100" placeholder="e.g. Rahul">
         <label for="contactPhone">Indian mobile number</label><input id="contactPhone" required inputmode="tel" placeholder="9876543210 or +919876543210">
         <label for="consentSource">Consent record / source (optional)</label><input id="consentSource" maxlength="200" placeholder="e.g. Opted in on website, 10 Dec 2026">
-        <label class="consent"><input id="consentCheck" type="checkbox" required><span>I have the recipient's permission to store this number, check its carrier, and send them ordinary SMS messages.</span></label>
+        <label class="consent"><input id="consentCheck" type="checkbox" required><span>I have the recipient's permission to store this number, check its carrier, send them ordinary SMS, and send an operator location request for this number.</span></label>
         <p class="muted" style="margin:8px 0 0">The carrier (Jio, Airtel, Vi, BSNL…) is looked up automatically when you save, including ported numbers.</p>
         <div class="actions"><button type="submit">Save contact</button></div>
       </form>
@@ -99,7 +99,7 @@ async function loadConfig() {
 let contactsCache = [];
 async function loadContacts() {
   const rows = await api('/api/contacts'); contactsCache = rows;
-  $('contactsBody').innerHTML = rows.length ? rows.map(c => `<tr><td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.phone)}</td><td>${escapeHtml(c.operator || 'Not checked')}</td><td>${c.consent ? '<span class="tag">Active</span>' : '<span class="tag">Revoked</span>'}</td><td>${c.consent ? `<button class="secondary" data-lookup="${c.id}">Check carrier</button> <button class="danger" data-revoke="${c.id}">Revoke consent</button>` : `<button class="secondary" data-renew="${c.id}">Record renewed consent</button>`}</td></tr>`).join('') : '<tr><td colspan="5">No contacts yet.</td></tr>';
+  $('contactsBody').innerHTML = rows.length ? rows.map(c => `<tr><td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.phone)}</td><td>${escapeHtml(c.operator || 'Not checked')}</td><td>${c.consent ? '<span class="tag">Active</span>' : '<span class="tag">Revoked</span>'}</td><td>${c.consent ? `<button class="secondary" data-lookup="${c.id}">Check carrier</button> <button class="secondary" data-locate="${c.id}">Request location</button> <button class="danger" data-revoke="${c.id}">Revoke consent</button>` : `<button class="secondary" data-renew="${c.id}">Record renewed consent</button>`}</td></tr>`).join('') : '<tr><td colspan="5">No contacts yet.</td></tr>';
   const eligible = rows.filter(c=>c.consent);
   const options = '<option value="">Choose contact</option>' + eligible.map(c=>`<option value="${c.id}">${escapeHtml(c.name)} — ${escapeHtml(c.phone)}</option>`).join('');
   $('sendContact').innerHTML = options.replace('Choose contact','Choose a recipient');
@@ -183,8 +183,15 @@ $('assignmentContact').addEventListener('change', e => {
   if (c && c.operator && [...sel.options].some(o => o.value === c.operator)) sel.value = c.operator;
 });
 $('contactsBody').addEventListener('click', async e => {
-  const lookup = e.target.dataset.lookup, revoke = e.target.dataset.revoke, renew = e.target.dataset.renew;
+  const lookup = e.target.dataset.lookup, revoke = e.target.dataset.revoke, renew = e.target.dataset.renew, locate = e.target.dataset.locate;
   try {
+    if (locate) {
+      if (!confirm('Send an operator location request for this contact? Make sure the contact consented and you are authorised to query this number.')) return;
+      e.target.disabled = true;
+      const r = await api(`/api/contacts/${locate}/location-request`,{method:'POST',body:JSON.stringify({confirm:true})});
+      notice('lookupNotice',`Location request sent to ${r.carrier} (${r.service_number}): "${r.request_text}". ${r.note}`,'ok');
+      await loadMessages();
+    }
     if (renew) { const source=prompt('Where/when was consent renewed?'); if (source === null) return; await api(`/api/contacts/${renew}/consent`,{method:'POST',body:JSON.stringify({consent:true,consent_source:source})}); notice('lookupNotice','Consent renewed and recorded.','ok'); await loadContacts(); }
     if (lookup) { const r=await api(`/api/contacts/${lookup}/lookup`,{method:'POST',body:'{}'}); notice('lookupNotice',`Carrier: ${r.operator}. ${r.note}`,'ok'); await loadContacts(); }
     if (revoke) { if (!confirm('Revoke this contact’s consent? Sending will be blocked.')) return; await api(`/api/contacts/${revoke}/revoke`,{method:'POST',body:'{}'}); notice('lookupNotice','Consent revoked. Sending is now blocked.','ok'); await loadContacts(); }
