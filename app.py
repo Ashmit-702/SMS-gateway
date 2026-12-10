@@ -47,6 +47,11 @@ DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 DAILY_SEND_LIMIT = max(1, int(os.getenv("DAILY_SEND_LIMIT", "50")))
 MIN_SEND_INTERVAL_SECONDS = max(0, int(os.getenv("MIN_SEND_INTERVAL_SECONDS", "5")))
 WEBHOOK_MAX_AGE_SECONDS = max(30, int(os.getenv("WEBHOOK_MAX_AGE_SECONDS", "300")))
+# Look up a contact's carrier automatically when it is saved (set to "false" to disable).
+AUTO_OPERATOR_LOOKUP = os.getenv("AUTO_OPERATOR_LOOKUP", "true").strip().lower() not in {"0", "false", "no", "off"}
+# Max contacts handled per "check all missing carriers" call, and the pause between lookups.
+BULK_LOOKUP_LIMIT = max(1, int(os.getenv("BULK_LOOKUP_LIMIT", "50")))
+BULK_LOOKUP_DELAY_SECONDS = max(0.0, float(os.getenv("BULK_LOOKUP_DELAY_SECONDS", "0.5")))
 
 security = HTTPBasic()
 
@@ -132,6 +137,8 @@ def init_db() -> None:
         for name, declaration in (
             ("consent_source", "TEXT"),
             ("consent_revoked_at", "TEXT"),
+            ("operator", "TEXT"),
+            ("operator_lookup_at", "TEXT"),
         ):
             if name not in cols:
                 con.execute(f"ALTER TABLE contacts ADD COLUMN {name} {declaration}")
@@ -224,6 +231,30 @@ def gateway_request(method: str, path: str, **kwargs: Any) -> requests.Response:
                                 headers=headers, timeout=25, **kwargs)
     except requests.RequestException as exc:
         raise HTTPException(502, f"Could not reach SMSGate: {exc}") from exc
+
+
+LOOKUP_NOTE = "Best-effort carrier check; Recharge's endpoint is undocumented and may change."
+
+
+def run_operator_lookup(contact_id: int, phone: str) -> dict[str, Any]:
+    """Look up the carrier for one contact and store it.
+
+    Never raises: returns {"operator": <canonical carrier or None>,
+    "source_brand": <brand returned by the lookup>, "error": <reason or None>}.
+    """
+    try:
+        result = lookup_operator(phone) or {}
+    except Exception as exc:  # network/parsing problems must not break callers
+        result = {"operator": None, "error": str(exc)}
+    brand = result.get("operator")
+    if not brand:
+        return {"operator": None, "source_brand": None,
+                "error": result.get("error") or "No carrier returned"}
+    canonical = canonical_carrier(brand)
+    with db() as con:
+        con.execute("UPDATE contacts SET operator=?, operator_lookup_at=? WHERE id=?",
+                    (canonical, utc_now(), contact_id))
+    return {"operator": canonical, "source_brand": brand, "error": None}
 
 
 def response_error(response: requests.Response, action: str) -> HTTPException:
@@ -338,8 +369,14 @@ def add_contact(payload: ContactCreate, request: Request, _: str = Depends(requi
             )
         except sqlite3.IntegrityError:
             raise HTTPException(409, "That phone number already exists in the contact directory.")
-        row = con.execute("SELECT * FROM contacts WHERE id=?", (cur.lastrowid,)).fetchone()
-    return dict(row)
+        contact_id = cur.lastrowid
+    lookup_info: dict[str, Any] | None = None
+    if AUTO_OPERATOR_LOOKUP:
+        # The contact is already saved; a failed lookup only leaves the carrier blank.
+        lookup_info = run_operator_lookup(contact_id, phone)
+    with db() as con:
+        row = con.execute("SELECT * FROM contacts WHERE id=?", (contact_id,)).fetchone()
+    return {**dict(row), "operator_lookup": lookup_info}
 
 
 @app.post("/api/contacts/{contact_id}/revoke")
@@ -376,15 +413,31 @@ def lookup_contact_operator(contact_id: int, request: Request, _: str = Depends(
         raise HTTPException(404, "Contact not found.")
     if not contact["consent"]:
         raise HTTPException(403, "Carrier lookup is disabled because consent is not recorded.")
-    result = lookup_operator(contact["phone"])
-    if not result.get("operator"):
-        raise HTTPException(502, f"Carrier lookup failed: {result.get('error') or 'No carrier returned'}")
-    canonical = canonical_carrier(result["operator"])
+    result = run_operator_lookup(contact_id, contact["phone"])
+    if not result["operator"]:
+        raise HTTPException(502, f"Carrier lookup failed: {result['error']}")
+    return {"operator": result["operator"], "source_brand": result["source_brand"], "note": LOOKUP_NOTE}
+
+
+@app.post("/api/contacts/lookup-missing")
+def lookup_missing_operators(request: Request, _: str = Depends(require_dashboard_auth)):
+    """Check the carrier of every consented contact that does not have one yet."""
+    check_same_origin(request)
     with db() as con:
-        con.execute("UPDATE contacts SET operator=?, operator_lookup_at=? WHERE id=?",
-                    (canonical, utc_now(), contact_id))
-    return {"operator": canonical, "source_brand": result["operator"],
-            "note": "Best-effort carrier check; Recharge's endpoint is undocumented and may change."}
+        pending = con.execute(
+            "SELECT id, phone FROM contacts WHERE consent=1 AND (operator IS NULL OR operator='') "
+            "ORDER BY id LIMIT ?", (BULK_LOOKUP_LIMIT + 1,)
+        ).fetchall()
+    batch, remaining = pending[:BULK_LOOKUP_LIMIT], len(pending) > BULK_LOOKUP_LIMIT
+    results = []
+    for i, contact in enumerate(batch):
+        if i and BULK_LOOKUP_DELAY_SECONDS:
+            time.sleep(BULK_LOOKUP_DELAY_SECONDS)  # be gentle with the lookup endpoint
+        results.append({"contact_id": contact["id"], "phone": contact["phone"],
+                        **run_operator_lookup(contact["id"], contact["phone"])})
+    found = sum(1 for r in results if r["operator"])
+    return {"checked": len(results), "found": found, "failed": len(results) - found,
+            "more_remaining": remaining, "results": results, "note": LOOKUP_NOTE}
 
 
 @app.get("/api/operator-assignments")
