@@ -193,3 +193,69 @@ def test_location_request_sends_to_service_number(routed, monkeypatch):
     msgs = routed.get("/api/messages", auth=AUTH).json()
     assert any(m["phone"] == "67890" and m["message"] == "CEL 919876543210"
                and m["direction"] == "outgoing" for m in msgs)
+
+
+# --- WhatsApp intake + Supabase settings -------------------------------------
+
+def test_whatsapp_inbound_valid_stores_contact_no_auto_locate(client, monkeypatch):
+    m = client.app_module
+    monkeypatch.setattr(m, "lookup_operator", fake_lookup({"+919876543210": "Jio"}))
+    acks = []
+    monkeypatch.setattr(m, "wa_send", lambda to, text: acks.append((to, text)))
+    # Guarantee no SMS / location request goes out as a side effect of intake.
+    def no_send(*a, **k):
+        raise AssertionError("intake must not send any SMS")
+    monkeypatch.setattr(m, "gateway_request", no_send)
+
+    r = client.post("/api/whatsapp/inbound", json={"from_wa": "15550001@c.us", "text": "9876543210"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["valid"] and body["phone"] == "+919876543210" and body["operator"] == "Jio"
+
+    contacts = client.get("/api/contacts", auth=AUTH).json()
+    c = next(x for x in contacts if x["phone"] == "+919876543210")
+    assert c["consent"] == 0 and c["source"] == "whatsapp" and c["operator"] == "Jio"
+
+    inbound = client.get("/api/whatsapp/inbound", auth=AUTH).json()
+    assert inbound and inbound[0]["valid"] == 1 and inbound[0]["parsed_phone"] == "+919876543210"
+    assert acks and acks[0][0] == "15550001@c.us" and "+919876543210" in acks[0][1]
+
+
+def test_whatsapp_inbound_invalid_number(client, monkeypatch):
+    acks = []
+    monkeypatch.setattr(client.app_module, "wa_send", lambda to, text: acks.append((to, text)))
+    r = client.post("/api/whatsapp/inbound", json={"from_wa": "x@c.us", "text": "not a number"})
+    assert r.status_code == 200
+    body = r.json()
+    assert not body["valid"] and body["phone"] is None and body["contact_id"] is None
+    assert client.get("/api/contacts", auth=AUTH).json() == []
+    assert acks and "valid" in acks[0][1].lower()
+
+
+def test_whatsapp_inbound_token_enforced(client, monkeypatch):
+    m = client.app_module
+    monkeypatch.setattr(m, "lookup_operator", fake_lookup({"+919876543210": "Jio"}))
+    monkeypatch.setattr(m, "wa_send", lambda *a, **k: None)
+    m.set_setting("whatsapp_webhook_token", "secret")
+    bad = client.post("/api/whatsapp/inbound", json={"from_wa": "x", "text": "9876543210"},
+                      headers={"X-Token": "wrong"})
+    assert bad.status_code == 401
+    ok = client.post("/api/whatsapp/inbound", json={"from_wa": "x", "text": "9876543210"},
+                     headers={"X-Token": "secret"})
+    assert ok.status_code == 200 and ok.json()["valid"]
+
+
+def test_settings_roundtrip_masks_secrets(client):
+    client.post("/api/settings", auth=AUTH, json={
+        "supabase_url": "https://demo.supabase.co", "supabase_service_key": "super-secret"})
+    s = client.get("/api/settings", auth=AUTH).json()
+    assert s["supabase_url"] == "https://demo.supabase.co"
+    assert s["supabase_service_key"] == "set"      # masked, never echoed back
+    assert s["supabase_enabled"] is True
+
+
+def test_supabase_insert_skipped_when_unconfigured(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(client.app_module.requests, "post", lambda *a, **k: called.append(a))
+    client.app_module.supabase_insert("contacts", {"phone": "+919876543210"})
+    assert called == []   # no Supabase configured -> no outbound call

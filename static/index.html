@@ -75,6 +75,25 @@
       <div id="messagesNotice"></div>
     </section>
     <section class="card wide">
+      <h2>WhatsApp integration</h2>
+      <p class="muted">Scan the QR with WhatsApp → Linked devices to link a number. People can then send a mobile number to that WhatsApp; it is validated, stored and its carrier looked up. Locating a number still needs an authorised user to record consent and click <strong>Request location</strong> — it never happens automatically from an incoming WhatsApp message.</p>
+      <div id="waStatus" class="muted">Checking WhatsApp service…</div>
+      <div id="waQr" style="margin-top:12px"></div>
+      <div class="actions"><button id="waRefresh" class="secondary">Refresh</button></div>
+    </section>
+    <section class="card wide">
+      <h2>Integrations &amp; settings</h2>
+      <p class="muted">Stored on the server only. Secrets are write-only — a saved secret shows as “set”; leave it blank to keep the current value.</p>
+      <div class="grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+        <div><label for="supabaseUrl">Supabase URL</label><input id="supabaseUrl" placeholder="https://xxxx.supabase.co"></div>
+        <div><label for="supabaseKey">Supabase service key</label><input id="supabaseKey" type="password" placeholder="service_role key (server-side only)"></div>
+        <div><label for="waSidecar">WhatsApp service URL</label><input id="waSidecar" placeholder="http://127.0.0.1:8790"></div>
+        <div><label for="waToken">WhatsApp webhook token</label><input id="waToken" type="password" placeholder="shared secret between app and sidecar"></div>
+      </div>
+      <div class="actions"><button id="saveSettings">Save settings</button></div>
+      <div id="settingsNotice"></div>
+    </section>
+    <section class="card wide">
       <h2>Webhook setup</h2>
       <p class="muted">Requires a public HTTPS URL and the signing key from SMSGate app → Settings → Webhooks. This registers inbound SMS and delivery-status events.</p>
       <button id="setupWebhooks">Register / verify SMSGate webhooks</button>
@@ -203,6 +222,12 @@ $('setupWebhooks').onclick = async () => { if (!confirm('Register SMSGate webhoo
 $('refreshContacts').onclick = () => loadContacts().catch(e=>notice('contactNotice',e.message,'error'));
 $('refreshMessages').onclick = () => loadMessages().catch(e=>notice('messagesNotice',e.message,'error'));
 $('refreshInbox').onclick = async () => { try { const r=await api('/api/inbox/refresh',{method:'POST',body:'{}'}); notice('messagesNotice',r.note,'ok'); } catch(e) { notice('messagesNotice',e.message,'error'); } };
-refreshAll(); setInterval(()=>loadMessages().catch(()=>{}),15000);
+async function loadSettings(){ try{ const s=await api('/api/settings'); $('supabaseUrl').value=s.supabase_url||''; $('waSidecar').value=s.whatsapp_sidecar_url||''; if(s.supabase_service_key==='set') $('supabaseKey').placeholder='saved — leave blank to keep'; if(s.whatsapp_webhook_token==='set') $('waToken').placeholder='saved — leave blank to keep'; }catch(e){} }
+$('saveSettings').onclick=async()=>{ const body={supabase_url:$('supabaseUrl').value,whatsapp_sidecar_url:$('waSidecar').value}; if($('supabaseKey').value) body.supabase_service_key=$('supabaseKey').value; if($('waToken').value) body.whatsapp_webhook_token=$('waToken').value; try{ await api('/api/settings',{method:'POST',body:JSON.stringify(body)}); notice('settingsNotice','Settings saved.','ok'); $('supabaseKey').value=''; $('waToken').value=''; loadWhatsApp(); }catch(e){ notice('settingsNotice',e.message,'error'); } };
+async function loadWhatsApp(){ try{ const s=await api('/api/whatsapp/status'); if(!s.configured){ $('waStatus').textContent='Set the WhatsApp service URL below, start the sidecar, then refresh to scan the QR.'; $('waQr').innerHTML=''; return; } if(s.connected){ $('waStatus').innerHTML='<span class="tag">Connected</span>'; $('waQr').innerHTML=''; } else if(s.qr){ $('waStatus').textContent='Scan to link: WhatsApp → Linked devices → Link a device.'; $('waQr').innerHTML=`<img alt="WhatsApp QR" style="width:240px;height:240px;border:1px solid #e0e5e9;border-radius:8px" src="${s.qr}">`; } else { $('waStatus').textContent=s.error||'Waiting for the WhatsApp service…'; $('waQr').innerHTML=''; } }catch(e){ $('waStatus').textContent=e.message; } }
+$('waRefresh').onclick=()=>loadWhatsApp();
+refreshAll(); loadSettings(); loadWhatsApp();
+setInterval(()=>loadMessages().catch(()=>{}),15000);
+setInterval(()=>loadWhatsApp().catch(()=>{}),5000);
 </script>
 </body></html>
