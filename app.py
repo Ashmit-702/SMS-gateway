@@ -130,6 +130,21 @@ def init_db() -> None:
                 occurred_at TEXT NOT NULL,
                 FOREIGN KEY(assignment_id) REFERENCES operator_assignments(id)
             );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS whatsapp_inbound (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_wa TEXT NOT NULL,
+                raw_text TEXT NOT NULL,
+                parsed_phone TEXT,
+                valid INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                contact_id INTEGER,
+                received_at TEXT NOT NULL,
+                FOREIGN KEY(contact_id) REFERENCES contacts(id)
+            );
             """
         )
         # Gentle forward migrations for databases created by the initial safe build.
@@ -139,6 +154,7 @@ def init_db() -> None:
             ("consent_revoked_at", "TEXT"),
             ("operator", "TEXT"),
             ("operator_lookup_at", "TEXT"),
+            ("source", "TEXT DEFAULT 'dashboard'"),
         ):
             if name not in cols:
                 con.execute(f"ALTER TABLE contacts ADD COLUMN {name} {declaration}")
@@ -303,6 +319,18 @@ class WebhookSetupRequest(BaseModel):
 
 class LocationRequestPayload(BaseModel):
     confirm: bool
+
+
+class WhatsAppInbound(BaseModel):
+    from_wa: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class SettingsUpdate(BaseModel):
+    supabase_url: str | None = None
+    supabase_service_key: str | None = None
+    whatsapp_sidecar_url: str | None = None
+    whatsapp_webhook_token: str | None = None
 
 
 class OperatorAssignmentCreate(BaseModel):
@@ -801,6 +829,176 @@ def refresh_inbox(request: Request, _: str = Depends(require_dashboard_auth)):
     if response.status_code not in (200, 202, 204):
         raise response_error(response, "inbox refresh")
     return {"status": "refresh_requested", "note": "SMSGate will refresh the phone inbox and send matching webhook events."}
+
+
+# ===========================================================================
+# Settings store (editable from the dashboard; falls back to environment).
+# ===========================================================================
+SETTING_ENV = {
+    "supabase_url": "SUPABASE_URL",
+    "supabase_service_key": "SUPABASE_SERVICE_KEY",
+    "whatsapp_sidecar_url": "WHATSAPP_SIDECAR_URL",
+    "whatsapp_webhook_token": "WHATSAPP_WEBHOOK_TOKEN",
+}
+SECRET_SETTINGS = {"supabase_service_key", "whatsapp_webhook_token"}
+
+
+def get_setting(key: str, default: str | None = None) -> str | None:
+    with db() as con:
+        row = con.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    if row and row[0]:
+        return row[0]
+    env_name = SETTING_ENV.get(key)
+    return os.getenv(env_name, default) if env_name else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with db() as con:
+        con.execute(
+            "INSERT INTO app_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+
+def supabase_enabled() -> bool:
+    return bool(get_setting("supabase_url") and get_setting("supabase_service_key"))
+
+
+def supabase_insert(table: str, row: dict[str, Any]) -> None:
+    """Mirror a row into Supabase. Best-effort: SQLite stays the source of truth."""
+    if not supabase_enabled():
+        return
+    key = get_setting("supabase_service_key")
+    url = get_setting("supabase_url").rstrip("/") + f"/rest/v1/{table}"
+    try:
+        requests.post(url, json=row, timeout=10, headers={
+            "apikey": key, "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json", "Prefer": "return=minimal",
+        })
+    except requests.RequestException:
+        pass
+
+
+def wa_sidecar() -> str:
+    return (get_setting("whatsapp_sidecar_url", "http://127.0.0.1:8790") or "").rstrip("/")
+
+
+def wa_send(to: str, text: str) -> None:
+    """Send a WhatsApp reply through the sidecar. Best-effort."""
+    base = wa_sidecar()
+    if not base:
+        return
+    try:
+        requests.post(f"{base}/send", json={"to": to, "text": text}, timeout=10,
+                      headers={"X-Token": get_setting("whatsapp_webhook_token", "") or ""})
+    except requests.RequestException:
+        pass
+
+
+@app.get("/api/settings")
+def get_settings(_: str = Depends(require_dashboard_auth)):
+    def shown(key: str) -> str:
+        val = get_setting(key)
+        if not val:
+            return ""
+        return "set" if key in SECRET_SETTINGS else val
+    return {
+        "supabase_url": shown("supabase_url"),
+        "supabase_service_key": shown("supabase_service_key"),
+        "whatsapp_sidecar_url": shown("whatsapp_sidecar_url"),
+        "whatsapp_webhook_token": shown("whatsapp_webhook_token"),
+        "supabase_enabled": supabase_enabled(),
+    }
+
+
+@app.post("/api/settings")
+def update_settings(payload: SettingsUpdate, request: Request, _: str = Depends(require_dashboard_auth)):
+    check_same_origin(request)
+    for key, value in payload.dict(exclude_unset=True).items():
+        if value is not None:
+            set_setting(key, value.strip())
+    return {"status": "saved"}
+
+
+@app.get("/api/whatsapp/status")
+def whatsapp_status(_: str = Depends(require_dashboard_auth)):
+    base = wa_sidecar()
+    if not base:
+        return {"connected": False, "configured": False, "qr": None}
+    try:
+        r = requests.get(f"{base}/status", timeout=10,
+                         headers={"X-Token": get_setting("whatsapp_webhook_token", "") or ""})
+        data = r.json() if r.status_code == 200 else {}
+    except (requests.RequestException, ValueError):
+        return {"connected": False, "configured": True, "qr": None,
+                "error": "WhatsApp service unreachable."}
+    return {"connected": bool(data.get("connected")), "configured": True, "qr": data.get("qr")}
+
+
+@app.post("/api/whatsapp/inbound")
+async def whatsapp_inbound(payload: WhatsAppInbound, request: Request):
+    """Called by the WhatsApp sidecar for each inbound message. A valid 10-digit
+    Indian mobile is stored (consent defaults to OFF) and its carrier looked up;
+    the sender gets an acknowledgement. No location request is sent here."""
+    expected = get_setting("whatsapp_webhook_token")
+    if expected and not compare_digest(request.headers.get("X-Token", ""), expected):
+        raise HTTPException(401, "Invalid WhatsApp webhook token.")
+
+    phone, valid, reason = None, False, None
+    try:
+        phone = normalize_indian_mobile(payload.text)
+        valid = True
+    except HTTPException as exc:
+        reason = str(exc.detail)
+
+    contact_id, operator = None, None
+    if valid:
+        with db() as con:
+            existing = con.execute("SELECT * FROM contacts WHERE phone=?", (phone,)).fetchone()
+            if existing:
+                contact_id, operator = existing["id"], existing["operator"]
+            else:
+                cur = con.execute(
+                    "INSERT INTO contacts(name, phone, consent, consent_source, source, created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (f"WhatsApp {phone[-4:]}", phone, 0, "Submitted via WhatsApp", "whatsapp", utc_now())
+                )
+                contact_id = cur.lastrowid
+        if operator is None:
+            operator = run_operator_lookup(contact_id, phone).get("operator")
+
+    with db() as con:
+        con.execute(
+            "INSERT INTO whatsapp_inbound(from_wa, raw_text, parsed_phone, valid, reason, contact_id, received_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (payload.from_wa, payload.text, phone, 1 if valid else 0, reason, contact_id, utc_now())
+        )
+    supabase_insert("whatsapp_inbound", {
+        "from_wa": payload.from_wa, "raw_text": payload.text, "parsed_phone": phone,
+        "valid": valid, "reason": reason, "received_at": utc_now(),
+    })
+    if valid:
+        supabase_insert("contacts", {
+            "name": f"WhatsApp {phone[-4:]}", "phone": phone, "consent": False,
+            "consent_source": "Submitted via WhatsApp", "operator": operator,
+            "source": "whatsapp", "created_at": utc_now(),
+        })
+        ack = (f"Received {phone}. Carrier: {operator or 'unknown'}. Stored for review. "
+               "A location request is only sent after an authorised user records consent "
+               "on the dashboard — it is not automatic.")
+    else:
+        ack = f"That is not a valid 10-digit Indian mobile number ({reason}). Please resend just the number."
+    wa_send(payload.from_wa, ack)
+    return {"valid": valid, "phone": phone, "operator": operator,
+            "contact_id": contact_id, "reason": reason, "replied": True}
+
+
+@app.get("/api/whatsapp/inbound")
+def list_whatsapp_inbound(_: str = Depends(require_dashboard_auth)):
+    with db() as con:
+        rows = con.execute("SELECT * FROM whatsapp_inbound ORDER BY id DESC LIMIT 200").fetchall()
+    return [dict(r) for r in rows]
 
 
 if __name__ == "__main__":

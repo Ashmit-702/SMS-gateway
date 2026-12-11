@@ -89,3 +89,30 @@ NOTE on the earlier "does not send operator service commands" line above: that
 described the administrative *assignment* feature, which still only records
 routing. This location-request action is a separate, explicit, consent-gated
 step and does send an operator command.
+
+WhatsApp intake + Supabase
+==========================
+
+New: supabase_schema.sql, whatsapp/ (Node sidecar), settings + WhatsApp cards.
+
+Flow: someone sends a mobile number to the linked WhatsApp -> the sidecar POSTs
+it to POST /api/whatsapp/inbound -> the backend validates a 10-digit Indian
+mobile, stores it (consent OFF, source='whatsapp'), looks up the carrier, mirrors
+the row to Supabase, and replies to the sender. Locating that number is NOT
+automatic: it stays the consent-gated "Request location" action a dashboard user
+runs manually. Nothing is auto-forwarded to a fixed recipient.
+
+Supabase:
+  1. In Supabase > SQL editor, run supabase_schema.sql once.
+  2. In the dashboard > Integrations & settings, set the Supabase URL and the
+     service_role key (stored server-side; never shipped to the browser).
+  Mirroring is best-effort; the local SQLite DB stays the source of truth.
+
+WhatsApp QR:
+  1. cd whatsapp && npm install
+  2. Start it with BACKEND_URL and WHATSAPP_WEBHOOK_TOKEN set (see whatsapp/README.md).
+  3. In the dashboard set the WhatsApp service URL + the same token, then scan
+     the QR under "WhatsApp integration".
+
+Settings are stored in the app_settings table and override environment values,
+so no restart is needed. Secrets are write-only in the API (shown as "set").
