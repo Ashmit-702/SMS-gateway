@@ -1,32 +1,27 @@
 #!/usr/bin/env python3
 """
-operator_lookup.py — find the CURRENT mobile operator (carrier) of a phone number.
+operator_lookup.py — find the CURRENT mobile operator for a phone number.
 
-Uses recharge.com's public-facing GraphQL endpoint (the same check its website
-runs when you type a number to recharge). It is MNP-aware: a ported number
-returns the operator it is on now, not the one it was first issued by.
-
-The endpoint is undocumented and may change or rate-limit without notice, so
-callers must treat a failed lookup as "unknown", never as an error that blocks
-other work. Only the standard library is used (no extra dependencies).
+Uses recharge.com's internal HLR lookup (GraphQL). This is MNP-aware: it returns
+the operator the number is currently on, even if it was ported (unlike offline
+number-allocation databases).
 
 Usage:
-    python operator_lookup.py 9876543210
-    python operator_lookup.py +919876543210 9123456789     # several at once
+    python operator_lookup.py 9123456789
+    python operator_lookup.py +919123456789
+    python operator_lookup.py 9123456789 9876543210 9000000001   # multiple
 """
 
-from __future__ import annotations
-
+import sys
 import json
 import ssl
-import sys
-import urllib.error
 import urllib.request
+import urllib.error
 
 ENDPOINT = "https://www.recharge.com/v2/graphql"
 DEFAULT_DIAL_CODE = "91"   # India
+REDEEM_COUNTRY = "IN"
 LOCALE = "en"
-TIMEOUT_SECONDS = 15
 
 QUERY = (
     "query op($phoneNumber:String!,$localeSlug:LocaleSlug!){"
@@ -37,26 +32,23 @@ QUERY = (
 
 def to_e164(raw: str) -> str:
     """Normalise user input to E.164 (+<country><number>)."""
-    raw = (raw or "").strip()
     digits = "".join(ch for ch in raw if ch.isdigit())
-    if raw.startswith("+"):
+    if raw.strip().startswith("+"):
         return "+" + digits
-    if len(digits) == 10:                        # bare 10-digit Indian number
+    if len(digits) == 10:                       # bare 10-digit Indian number
         return "+" + DEFAULT_DIAL_CODE + digits
+    if digits.startswith(DEFAULT_DIAL_CODE):     # already has country code
+        return "+" + digits
     return "+" + digits
 
 
 def lookup(raw_number: str) -> dict:
-    """Return {"number", "operator", "slug", "id", "error"}.
-
-    `operator` is the brand name (e.g. "Jio", "Airtel", "Vi", "BSNL") or None
-    when the lookup failed; `error` then says why. Never raises on network errors.
-    """
     phone = to_e164(raw_number)
     body = json.dumps({
         "query": QUERY,
         "variables": {"phoneNumber": phone, "localeSlug": LOCALE},
     }).encode()
+
     req = urllib.request.Request(
         ENDPOINT,
         data=body,
@@ -68,28 +60,31 @@ def lookup(raw_number: str) -> dict:
         },
         method="POST",
     )
+    ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, context=ssl.create_default_context(),
-                                    timeout=TIMEOUT_SECONDS) as resp:
+        with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
             data = json.loads(resp.read().decode())
-    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+    except urllib.error.URLError as e:
         return {"number": phone, "operator": None, "error": str(e)}
 
     if data.get("errors"):
         return {"number": phone, "operator": None,
-                "error": data["errors"][0].get("message") or "Lookup error"}
+                "error": data["errors"][0].get("message")}
 
     prod = (data.get("data") or {}).get("productByAttributes")
-    if not prod or not prod.get("brandName"):
+    if not prod:
         return {"number": phone, "operator": None,
                 "error": "No operator found (invalid number or not supported)"}
 
-    return {"number": phone, "operator": prod["brandName"],
+    return {"number": phone, "operator": prod.get("brandName"),
             "slug": prod.get("slug"), "id": prod.get("id"), "error": None}
 
 
-def main() -> None:
-    nums = sys.argv[1:] or [input("Enter phone number: ").strip()]
+def main():
+    nums = sys.argv[1:]
+    if not nums:
+        nums = [input("Enter phone number: ").strip()]
+
     for n in nums:
         r = lookup(n)
         if r["operator"]:
